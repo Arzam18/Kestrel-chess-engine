@@ -1,0 +1,13 @@
+Kestrel 5.3 — Android ARM64 NEON port
+
+- Added explicit baseline AArch64 NEON kernels for NNUE feature-row accumulation and removal.
+- Added NEON fused make/unmake accumulator deltas and Finny-cache row passes.
+- Added NEON clipping / pair-product generation for NNUE input features.
+- Added NEON exact int32 layer-2 accumulation and fused float layer-3/output operations for the shipped 16/32 head.
+- Preserved the generic scalar implementation on non-AArch64 targets and retained the existing AVX2 implementation unchanged.
+- Added a dedicated Android Bionic API 24 build script and a GitHub Actions workflow using NDK r27c.
+- Generates an 8-search-copy mobile build from the upstream base source (Threads 1–8), retaining multithreading without carrying all 128 release search copies into the mobile executable. It uses the Kestrel 5.3 engine ID and caps the Hash option at 2048 MB.
+- Embeds the upstream Kestrel 5.3 network downloaded from the v5.3 release; the network is not a separate DroidFish runtime dependency.
+- Uses baseline ARM64 NEON only. No SDOT/UDOT variant is advertised because the current network data types do not expose a suitable int8-by-int8 dot-product kernel.
+
+No intended changes to search, move generation, time management, evaluation weights, network parameters or UCI semantics.
