@@ -1,0 +1,105 @@
+name: Build Kestrel Android ARM64 NEON
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/kestrel_5_3_base.cpp'
+      - 'scripts/build-android-arm64.sh'
+      - '.github/workflows/android.yml'
+      - 'docs/ANDROID_ARM64.md'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Android Bionic ARM64 NEON (NDK r27c)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install pinned Android NDK
+        run: sdkmanager "ndk;${NDK_VERSION}"
+
+      - name: Download the Kestrel 5.3 embedded network
+        run: |
+          curl --fail --location --retry 3 --retry-delay 2 \
+            "https://github.com/Alon-Berg/Kestrel-chess-engine/releases/download/v5.3/kestrel_net_5_3.bin" \
+            --output kestrel_net.bin
+          test -s kestrel_net.bin
+          file kestrel_net.bin
+
+      - name: Build and bench host reference
+        run: |
+          python3 scripts/make_threads.py 8 build/kestrel_5_3_android.cpp \
+            --src src/kestrel_5_3_base.cpp \
+            --id-name "Kestrel 5.3 Android" \
+            --hash-max 2048
+          g++ -std=c++17 -O3 -DNDEBUG -pthread \
+            -o kestrel-host build/kestrel_5_3_android.cpp
+          EXPECT="$(tr -d '\r\n ' < tests/BENCH)"
+          OUT="$(./kestrel-host bench 12 | tail -n 1)"
+          echo "$OUT"
+          echo "$OUT" | grep -q "nodes ${EXPECT} "
+          printf 'uci\nisready\nposition startpos moves e2e4 e7e5\ngo depth 10\nquit\n' \
+            | ./kestrel-host | tee host-uci.txt
+          grep -q '^uciok' host-uci.txt
+          grep -q '^readyok' host-uci.txt
+          grep -q '^bestmove ' host-uci.txt
+
+      - name: Build Android binary
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          export ANDROID_API=24
+          scripts/build-android-arm64.sh dist/kestrel-5.3-android-arm64-neon
+
+      - name: Verify Android ELF and NEON instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=dist/kestrel-5.3-android-arm64-neon
+          TOOL="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$TOOL/llvm-readelf" -h "$BIN" | tee elf-header.txt
+          grep -q 'AArch64' elf-header.txt
+          grep -q 'DYN (Position-Independent Executable file)' elf-header.txt
+          "$TOOL/llvm-readelf" -lW "$BIN" > elf-program-headers.txt
+          python3 - <<'PY'
+          import re
+          text = open('elf-program-headers.txt', encoding='utf-8').read()
+          loads = [line for line in text.splitlines() if re.match(r'\s*LOAD\s', line)]
+          assert loads, 'No PT_LOAD segments found'
+          aligns = [int(line.split()[-1], 16) for line in loads]
+          assert all(a >= 16384 and a & (a - 1) == 0 for a in aligns), f'PT_LOAD alignment below 16 KiB: {aligns}'
+          print('PT_LOAD alignment:', ', '.join(hex(a) for a in aligns))
+          PY
+          "$TOOL/llvm-readelf" -dW "$BIN" > elf-dynamic.txt
+          if grep -qi 'libc++_shared\.so' elf-dynamic.txt; then
+            echo 'Unexpected libc++_shared.so dependency' >&2
+            exit 1
+          fi
+          "$TOOL/llvm-objdump" -d "$BIN" > android-disassembly.txt
+          grep -Eiq '\bfmla\b|\bsmull\b|\bsmlal\b' android-disassembly.txt || {
+            echo 'No expected AArch64 NEON arithmetic found' >&2
+            exit 1
+          }
+          if grep -Eiq '\bsdot\b|\budot\b' android-disassembly.txt; then
+            echo 'Unexpected DotProd instruction in baseline NEON artifact' >&2
+            exit 1
+          fi
+          file "$BIN"
+          cat elf-dynamic.txt
+
+      - name: Upload Android ARM64 NEON engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kestrel-5.3-Android-ARM64-NEON
+          path: dist/kestrel-5.3-android-arm64-neon
+          if-no-files-found: error
