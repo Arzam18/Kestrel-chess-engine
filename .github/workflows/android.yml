@@ -21,10 +21,12 @@ jobs:
       NDK_VERSION: 27.2.12479018
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
       - name: Install pinned Android NDK
         run: sdkmanager "ndk;${NDK_VERSION}"
