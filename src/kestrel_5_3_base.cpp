@@ -280,6 +280,12 @@ static int k41OrdE = K41_ORD_E, k41OrdW = K41_ORD_W, k41ChkBV = K41_CHKB_V;     
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define KESTREL_ARM64_NEON 1
+#else
+#define KESTREL_ARM64_NEON 0
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #endif
@@ -517,6 +523,44 @@ alignas(64) static uint8_t nnKK[KESTREL_H1 * 2];      // per block of 32 neurons
 #endif
 static inline int nnSig(int s) { const int g = s & 24; return g == 8 ? s + 8 : (g == 16 ? s - 8 : s); }      // stored position <-> neuron of a sigma-ordered row (an involution)
 static inline int nnW(const int8_t* w, int j) { return NN_SIGMA ? (int)w[nnSig(j)] : (int)w[j]; }      // the int8 weight of neuron j of a row
+
+#if KESTREL_ARM64_NEON
+// ARM64 baseline kernel for the feature-transformer rows. The scale is at most
+// 127 and the stored weight is signed int8 (including -128), so each
+// individual product fits exactly in int16. These helpers preserve the scalar
+// update order; no DotProd extension is required by this network format.
+static inline int16x8_t nnNeonRowProduct(const int8_t* row, int j) {
+    return vmulq_s16(vmovl_s8(vld1_s8(row + j)), vld1q_s16(nnK + j));
+}
+static inline void nnAccAddRow(int16_t* dst, const int8_t* row) {
+    for (int j = 0; j < NN_H; j += 8)
+        vst1q_s16(dst + j, vaddq_s16(vld1q_s16(dst + j), nnNeonRowProduct(row, j)));
+}
+static inline void nnAccSubRow(int16_t* dst, const int8_t* row) {
+    for (int j = 0; j < NN_H; j += 8)
+        vst1q_s16(dst + j, vsubq_s16(vld1q_s16(dst + j), nnNeonRowProduct(row, j)));
+}
+static inline void nnAccAddSubRows(int16_t* dst, const int16_t* src,
+                                   const int8_t* wa, const int8_t* wf, const int8_t* wc) {
+    for (int j = 0; j < NN_H; j += 8) {
+        const int16x8_t base = vld1q_s16(src + j);
+        const int16x8_t pa = nnNeonRowProduct(wa, j);
+        const int16x8_t pf = nnNeonRowProduct(wf, j);
+        int32x4_t lo = vmovl_s16(vget_low_s16(base));
+        int32x4_t hi = vmovl_s16(vget_high_s16(base));
+        lo = vaddq_s32(lo, vmovl_s16(vget_low_s16(pa)));
+        hi = vaddq_s32(hi, vmovl_s16(vget_high_s16(pa)));
+        lo = vsubq_s32(lo, vmovl_s16(vget_low_s16(pf)));
+        hi = vsubq_s32(hi, vmovl_s16(vget_high_s16(pf)));
+        if (wc) {
+            const int16x8_t pc = nnNeonRowProduct(wc, j);
+            lo = vsubq_s32(lo, vmovl_s16(vget_low_s16(pc)));
+            hi = vsubq_s32(hi, vmovl_s16(vget_high_s16(pc)));
+        }
+        vst1q_s16(dst + j, vcombine_s16(vmovn_s32(lo), vmovn_s32(hi)));
+    }
+}
+#endif
 static void* nnW1OwnBase = nullptr;      // the allocation behind the rows of the current net when they are not used in place
 static int8_t* nnNewRows(size_t n, void** base) { void* b = malloc(n + 64); if (!b) return nullptr; *base = b; return (int8_t*)(((uintptr_t)b + 63) & ~(uintptr_t)63); }
 static void nnRowsSigma(int8_t* o, const int8_t* s, size_t n) { for (size_t i = 0; i < n; i += 32) { memcpy(o + i, s + i, 8); memcpy(o + i + 8, s + i + 16, 8); memcpy(o + i + 16, s + i + 8, 8); memcpy(o + i + 24, s + i + 24, 8); } }
@@ -689,7 +733,7 @@ static inline int nnTail2(const float* accf, int ob, float sc) {      // layers 
 }
 #endif
 #if !defined(__AVX2__) && KESTREL_L2 == 16 && KESTREL_L3 == 32
-// 4.2: the evaluation of the builds without AVX2 (x86-64, x86-64-v2, ARM64, WebAssembly): the arithmetic of the AVX2 + FMA code (nnL2i4 + nnTail2) in plain C++, so that every build computes the same float values bit for bit.
+// 4.2: the evaluation fallback without AVX2 (x86-64, x86-64-v2, ARM64, WebAssembly): exact integer layer-2 sums and the same fused float arithmetic; AArch64 has a NEON specialization below.
 // Layer 2: exact int32 sums of four input pairs (nnL2Int guarantees that they cannot overflow), converted to float and added in the same order.  Layers 3 / 4: the same fused multiply-adds in the same order
 // (hardware FMA where the target has it, otherwise the equal double-precision evaluation, which can differ only when the double rounding hits a float midpoint: probability about 2^-29 per operation).
 static inline float nnFma(float a, float b, float c) {
@@ -705,11 +749,26 @@ static int nnEvalScalarEV(const int16_t* x, const uint16_t* nzp, int cnt, int ob
     float accf[NN_L2];
     for (int k = 0; k < NN_L2; k++) {
         const int16_t* w = nnW2q[ob][k]; float a = 0.0f; int c = 0;
+#if KESTREL_ARM64_NEON
+        for (; c + 3 < cnt; c += 4) {
+            alignas(16) int16_t xv[8], wv[8];
+            for (int q = 0; q < 4; q++) {
+                const int j = nzp[c + q];
+                xv[2 * q] = x[2 * j]; xv[2 * q + 1] = x[2 * j + 1];
+                wv[2 * q] = w[2 * j]; wv[2 * q + 1] = w[2 * j + 1];
+            }
+            const int16x8_t vx = vld1q_s16(xv), vw = vld1q_s16(wv);
+            const int32x4_t p0 = vmull_s16(vget_low_s16(vx), vget_low_s16(vw));
+            const int32x4_t p1 = vmull_s16(vget_high_s16(vx), vget_high_s16(vw));
+            a += (float)vaddvq_s32(vaddq_s32(p0, p1));
+        }
+#else
         for (; c + 3 < cnt; c += 4) {
             int s = 0;
             for (int q = 0; q < 4; q++) { const int j = nzp[c + q]; s += (int)x[2 * j] * w[2 * j] + (int)x[2 * j + 1] * w[2 * j + 1]; }
             a += (float)s;
         }
+#endif
         for (; c < cnt; c++) { const int j = nzp[c]; a += (float)((int)x[2 * j] * w[2 * j] + (int)x[2 * j + 1] * w[2 * j + 1]); }
         accf[k] = a;
     }
@@ -718,15 +777,36 @@ static int nnEvalScalarEV(const int16_t* x, const uint16_t* nzp, int cnt, int ob
     const float* w3 = nnHW3 + (size_t)ob * 2 * NN_L2 * NN_L3;
     float zA[NN_L3], zB[NN_L3];
     for (int l = 0; l < NN_L3; l++) { zA[l] = nnHb3[ob * NN_L3 + l]; zB[l] = 0.0f; }
+#if KESTREL_ARM64_NEON
+    for (int j = 0; j < 2 * NN_L2; j += 2) {
+        const float* wa = w3 + j * NN_L3; const float* wb = wa + NN_L3;
+        for (int l = 0; l < NN_L3; l += 4) {
+            float32x4_t a4 = vfmaq_n_f32(vld1q_f32(zA + l), vld1q_f32(wa + l), u[j]);
+            float32x4_t b4 = vfmaq_n_f32(vld1q_f32(zB + l), vld1q_f32(wb + l), u[j + 1]);
+            vst1q_f32(zA + l, a4); vst1q_f32(zB + l, b4);
+        }
+    }
+#else
     for (int j = 0; j < 2 * NN_L2; j += 2) {
         const float* wa = w3 + j * NN_L3; const float* wb = wa + NN_L3;
         for (int l = 0; l < NN_L3; l++) { zA[l] = nnFma(u[j], wa[l], zA[l]); zB[l] = nnFma(u[j + 1], wb[l], zB[l]); }
     }
+#endif
     float t[NN_L3];
     for (int l = 0; l < NN_L3; l++) t[l] = nnMin1(nnMax0(zA[l] + zB[l]));
     const float* w4 = nnHW4 + ob * NN_L3;
     float o[8];
+#if KESTREL_ARM64_NEON
+    for (int l = 0; l < 8; l += 4) {
+        const float32x4_t a4 = vfmaq_f32(vmulq_f32(vld1q_f32(t + 8 + l), vld1q_f32(w4 + 8 + l)),
+                                         vld1q_f32(t + l), vld1q_f32(w4 + l));
+        const float32x4_t b4 = vfmaq_f32(vmulq_f32(vld1q_f32(t + 24 + l), vld1q_f32(w4 + 24 + l)),
+                                         vld1q_f32(t + 16 + l), vld1q_f32(w4 + 16 + l));
+        vst1q_f32(o + l, vaddq_f32(a4, b4));
+    }
+#else
     for (int l = 0; l < 8; l++) o[l] = nnFma(t[l], w4[l], t[8 + l] * w4[8 + l]) + nnFma(t[16 + l], w4[16 + l], t[24 + l] * w4[24 + l]);
+#endif
     const float s0 = o[0] + o[4], s1 = o[1] + o[5], s2 = o[2] + o[6], s3 = o[3] + o[7];
     float cp = (nnHb4[ob] + ((s0 + s2) + (s1 + s3))) * nnCpPerUnit * nnScale;
     if (cp > 3000.0f) cp = 3000.0f; else if (cp < -3000.0f) cp = -3000.0f;
@@ -797,11 +877,23 @@ static int netEval(const int16_t* S, const int16_t* O, int npieces) { PROF(5)
 #endif
 #else
     alignas(64) int16_t x[NN_H];
+#if KESTREL_ARM64_NEON
+    const int16x8_t z = vdupq_n_s16(0), qa = vdupq_n_s16(NN_QA);
+    for (int i = 0; i < NN_H2; i += 8) {
+        const int16x8_t sa = vminq_s16(vmaxq_s16(vld1q_s16(S + i), z), qa);
+        const int16x8_t sb = vminq_s16(vmaxq_s16(vld1q_s16(S + i + NN_H2), z), qa);
+        const int16x8_t oa = vminq_s16(vmaxq_s16(vld1q_s16(O + i), z), qa);
+        const int16x8_t obv = vminq_s16(vmaxq_s16(vld1q_s16(O + i + NN_H2), z), qa);
+        vst1q_s16(x + i, vmulq_s16(sa, sb));
+        vst1q_s16(x + NN_H2 + i, vmulq_s16(oa, obv));
+    }
+#else
     for (int i = 0; i < NN_H2; i++) {
         int a = S[i], b = S[i + NN_H2], c = O[i], d = O[i + NN_H2];
         a = a < 0 ? 0 : (a > NN_QA ? NN_QA : a); b = b < 0 ? 0 : (b > NN_QA ? NN_QA : b); c = c < 0 ? 0 : (c > NN_QA ? NN_QA : c); d = d < 0 ? 0 : (d > NN_QA ? NN_QA : d);
         x[i] = (int16_t)(a * b); x[NN_H2 + i] = (int16_t)(c * d);          // at most 181 * 181 = 32761
     }
+#endif
     const int ob = npieces <= 2 ? 0 : std::min(NN_NOB - 1, (npieces - 2) * NN_NOB / 32);
     const float sc = 1.0f / ((float)(NN_QA * NN_QA) * NN_W2S);
     uint16_t nzp[NN_H2]; int cnt = 0;                      // 2.3: the pairs (x[2j], x[2j + 1]) that are not both zero, in increasing order (the AVX2 code lists them the same way)
@@ -897,14 +989,24 @@ struct Pos {
           pstMg += sg * Wmg[ix]; pstEg += sg * Weg[ix]; phaseAcc += (t == 1 || t == 2) ? 1 : (t == 3 ? 2 : (t == 4 ? 4 : 0)); }
         if (pc % 6 == 5) orient(pc / 6, sq);          // a king arrives: from now on its side sees the board from this king square
         if (NN && nnueReady) { const int8_t* w0 = nnW1 + (size_t)(kOff[0] + nnBase(0, pc, sq, kMir[0])) * NN_H; const int8_t* w1 = nnW1 + (size_t)(kOff[1] + nnBase(1, pc, sq, kMir[1])) * NN_H;
-            for (int j = 0; j < NN_H; j++) { acc[0][j] = (int16_t)(acc[0][j] + nnW(w0, j) * nnK[j]); acc[1][j] = (int16_t)(acc[1][j] + nnW(w1, j) * nnK[j]); } }
+#if KESTREL_ARM64_NEON
+            nnAccAddRow(acc[0], w0); nnAccAddRow(acc[1], w1);
+#else
+            for (int j = 0; j < NN_H; j++) { acc[0][j] = (int16_t)(acc[0][j] + nnW(w0, j) * nnK[j]); acc[1][j] = (int16_t)(acc[1][j] + nnW(w1, j) * nnK[j]); }
+#endif
+        }
     }
     template<bool NN = true> inline void rem(int pc, int sq) {
         U64 b = 1ULL << sq; P[pc] ^= b; Occ[pc >= 6] ^= b; All ^= b; B[sq] = EMPTYP; hash ^= ZP[pc][sq];
         { int t = pc % 6, ix = t * 64 + (pc < 6 ? sq : (sq ^ 56)), sg = pc < 6 ? 1 : -1;
           pstMg -= sg * Wmg[ix]; pstEg -= sg * Weg[ix]; phaseAcc -= (t == 1 || t == 2) ? 1 : (t == 3 ? 2 : (t == 4 ? 4 : 0)); }
         if (NN && nnueReady) { const int8_t* w0 = nnW1 + (size_t)(kOff[0] + nnBase(0, pc, sq, kMir[0])) * NN_H; const int8_t* w1 = nnW1 + (size_t)(kOff[1] + nnBase(1, pc, sq, kMir[1])) * NN_H;
-            for (int j = 0; j < NN_H; j++) { acc[0][j] = (int16_t)(acc[0][j] - nnW(w0, j) * nnK[j]); acc[1][j] = (int16_t)(acc[1][j] - nnW(w1, j) * nnK[j]); } }
+#if KESTREL_ARM64_NEON
+            nnAccSubRow(acc[0], w0); nnAccSubRow(acc[1], w1);
+#else
+            for (int j = 0; j < NN_H; j++) { acc[0][j] = (int16_t)(acc[0][j] - nnW(w0, j) * nnK[j]); acc[1][j] = (int16_t)(acc[1][j] - nnW(w1, j) * nnK[j]); }
+#endif
+        }
     }
     inline void addBB(int pc, int sq) { U64 b = 1ULL << sq; P[pc] |= b; Occ[pc >= 6] |= b; All |= b; B[sq] = pc; }
     inline void remBB(int pc, int sq) { U64 b = 1ULL << sq; P[pc] ^= b; Occ[pc >= 6] ^= b; All ^= b; B[sq] = EMPTYP; }
@@ -931,6 +1033,8 @@ struct Pos {
                 _mm256_store_si256((__m256i*)(dst + j), lo); _mm256_store_si256((__m256i*)(dst + j + 16), hi);
             }
         }
+#elif KESTREL_ARM64_NEON
+        nnAccAddSubRows(dst, src, wa, wf, wc);
 #else
         if (wc) { for (int j = 0; j < NN_H; j++) dst[j] = (int16_t)(src[j] + nnW(wa, j) * nnK[j] - nnW(wf, j) * nnK[j] - nnW(wc, j) * nnK[j]); }
         else { for (int j = 0; j < NN_H; j++) dst[j] = (int16_t)(src[j] + nnW(wa, j) * nnK[j] - nnW(wf, j) * nnK[j]); }
@@ -948,11 +1052,15 @@ struct Pos {
     }
     inline int kKey(int c) const { return kOff[c] * 2 + kMir[c]; }
     void refreshPersp(int p) {                       // rebuild one side's accumulators from scratch (its king orientation is current)
-        for (int j = 0; j < NN_H; j++) acc[p][j] = nnB1[j];
+        memcpy(acc[p], nnB1, sizeof acc[p]);
         psq[p] = 0; psq2[p] = 0;
         for (int sq = 0; sq < 64; sq++) if (B[sq] != EMPTYP) {
             const int8_t* w = nnW1 + (size_t)(kOff[p] + nnBase(p, B[sq], sq, kMir[p])) * NN_H;
+#if KESTREL_ARM64_NEON
+            nnAccAddRow(acc[p], w);
+#else
             for (int j = 0; j < NN_H; j++) acc[p][j] = (int16_t)(acc[p][j] + nnW(w, j) * nnK[j]);
+#endif
         }
     }
     void refresh() {
@@ -980,6 +1088,17 @@ struct Pos {
                     lo = _mm256_sub_epi16(lo, _mm256_maddubs_epi16(klo, _mm256_unpacklo_epi8(x, z))); hi = _mm256_sub_epi16(hi, _mm256_maddubs_epi16(khi, _mm256_unpackhi_epi8(x, z))); }
             }
             _mm256_store_si256((__m256i*)(a + j), lo); _mm256_store_si256((__m256i*)(a + j + 16), hi);
+        }
+#elif KESTREL_ARM64_NEON
+        for (int j = 0; j < NN_H; j += 8) {
+            const int16x8_t base = vld1q_s16(a + j);
+            int32x4_t lo = vmovl_s16(vget_low_s16(base));
+            int32x4_t hi = vmovl_s16(vget_high_s16(base));
+            if constexpr (NA > 0) { const int16x8_t p = nnNeonRowProduct(ad[0], j); lo = vaddq_s32(lo, vmovl_s16(vget_low_s16(p))); hi = vaddq_s32(hi, vmovl_s16(vget_high_s16(p))); }
+            if constexpr (NA > 1) { const int16x8_t p = nnNeonRowProduct(ad[1], j); lo = vaddq_s32(lo, vmovl_s16(vget_low_s16(p))); hi = vaddq_s32(hi, vmovl_s16(vget_high_s16(p))); }
+            if constexpr (NR > 0) { const int16x8_t p = nnNeonRowProduct(rm[0], j); lo = vsubq_s32(lo, vmovl_s16(vget_low_s16(p))); hi = vsubq_s32(hi, vmovl_s16(vget_high_s16(p))); }
+            if constexpr (NR > 1) { const int16x8_t p = nnNeonRowProduct(rm[1], j); lo = vsubq_s32(lo, vmovl_s16(vget_low_s16(p))); hi = vsubq_s32(hi, vmovl_s16(vget_high_s16(p))); }
+            vst1q_s16(a + j, vcombine_s16(vmovn_s32(lo), vmovn_s32(hi)));
         }
 #else
         for (int j = 0; j < NN_H; j++) {
