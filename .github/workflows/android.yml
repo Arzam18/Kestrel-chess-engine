@@ -61,7 +61,7 @@ jobs:
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/${NDK_VERSION}"
           export ANDROID_API=24
-          scripts/build-android-arm64.sh dist/kestrel-5.3-android-arm64-neon
+          bash scripts/build-android-arm64.sh dist/kestrel-5.3-android-arm64-neon
 
       - name: Verify Android ELF and NEON instructions
         shell: bash
