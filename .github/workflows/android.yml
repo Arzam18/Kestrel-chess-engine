@@ -71,8 +71,16 @@ jobs:
           TOOL="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$TOOL/llvm-readelf" -h "$BIN" | tee elf-header.txt
           grep -q 'AArch64' elf-header.txt
-          grep -q 'DYN (Position-Independent Executable file)' elf-header.txt
+          # ET_DYN is used for Android PIE executables as well as shared libraries.
+          # Confirm PIE by requiring a nonzero entry point and Android's PT_INTERP.
+          grep -Eq 'Type:[[:space:]]+DYN[[:space:]]' elf-header.txt
+          grep -Eq 'Entry point address:[[:space:]]+0x[1-9a-fA-F][0-9a-fA-F]*' elf-header.txt
           "$TOOL/llvm-readelf" -lW "$BIN" > elf-program-headers.txt
+          grep -Fq 'Requesting program interpreter: /system/bin/linker64' elf-program-headers.txt || {
+            echo 'Expected Android ARM64 PIE interpreter /system/bin/linker64 was not found' >&2
+            cat elf-program-headers.txt >&2
+            exit 1
+          }
           python3 - <<'PY'
           import re
           text = open('elf-program-headers.txt', encoding='utf-8').read()
