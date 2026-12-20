@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NDK="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}"
 API="${ANDROID_API:-24}"
-OUT="${1:-$ROOT/dist/kestrel-5.3-android-arm64-neon}"
+OUT="${1:-$ROOT/dist/kestrel-6.0.1-android-arm64-neon}"
 if [[ "$OUT" != /* ]]; then OUT="$ROOT/$OUT"; fi
 
 if [[ -z "$NDK" || ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64" ]]; then
@@ -12,7 +12,7 @@ if [[ -z "$NDK" || ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64" ]]; then
   exit 2
 fi
 if [[ ! -s "$ROOT/kestrel_net.bin" ]]; then
-  echo "Missing kestrel_net.bin. Download the Kestrel 5.3 release network into the repository root first." >&2
+  echo "Missing kestrel_net.bin. Download the Kestrel 6.0.1 release network into the repository root first." >&2
   exit 2
 fi
 
@@ -25,9 +25,9 @@ fi
 
 mkdir -p "$(dirname "$OUT")" "$ROOT/build"
 cd "$ROOT"   # The source embeds kestrel_net.bin with assembler .incbin relative to cwd.
-python3 scripts/make_threads.py 8 build/kestrel_5_3_android.cpp \
-  --src src/kestrel_5_3_base.cpp \
-  --id-name "Kestrel 5.3 Android" \
+python3 scripts/make_threads.py 8 build/kestrel_6_0_1_android.cpp \
+  --src src/kestrel_6_0_1_base.cpp \
+  --id-name "Kestrel 6.0.1 Android" \
   --hash-max 2048
 "$CXX" \
   -std=c++17 -O3 -DNDEBUG \
@@ -36,7 +36,7 @@ python3 scripts/make_threads.py 8 build/kestrel_5_3_android.cpp \
   -Wl,-z,max-page-size=16384 \
   -Wl,-z,relro -Wl,-z,now \
   -static-libstdc++ \
-  -o "$OUT" build/kestrel_5_3_android.cpp
+  -o "$OUT" build/kestrel_6_0_1_android.cpp
 
 chmod 755 "$OUT"
 echo "Built: $OUT"
