@@ -4,7 +4,10 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'src/kestrel_5_3_base.cpp'
+      - 'src/kestrel_6_0_1_base.cpp'
+      - 'scripts/make_threads.py'
+      - 'tests/BENCH'
+      - 'ANDROID-ARM64-NEON-CHANGELOG-KESTREL.txt'
       - 'scripts/build-android-arm64.sh'
       - '.github/workflows/android.yml'
       - 'docs/ANDROID_ARM64.md'
@@ -31,28 +34,38 @@ jobs:
       - name: Install pinned Android NDK
         run: sdkmanager "ndk;${NDK_VERSION}"
 
-      - name: Download the Kestrel 5.3 embedded network
+      - name: Download and validate the Kestrel 6.0.1 embedded network
         run: |
           curl --fail --location --retry 3 --retry-delay 2 \
-            "https://github.com/Alon-Berg/Kestrel-chess-engine/releases/download/v5.3/kestrel_net_5_3.bin" \
+            "https://github.com/Alon-Berg/Kestrel-chess-engine/releases/download/v6.0.1/kestrel_net_6_0_1.bin" \
             --output kestrel_net.bin
-          test -s kestrel_net.bin
+          python3 - <<'PYNET'
+          from pathlib import Path
+          net = Path("kestrel_net.bin")
+          data = net.read_bytes()
+          if len(data) < 30 * 1024 * 1024:
+              raise SystemExit(f"Kestrel 6.0.1 network is unexpectedly small: {len(data)} bytes")
+          if data[:8] != b"KSTRNET4":
+              raise SystemExit(f"Unexpected network format: {data[:8]!r}; expected KSTRNET4")
+          print(f"Validated Kestrel 6.0.1 KSTRNET4 network: {len(data):,} bytes")
+          PYNET
           file kestrel_net.bin
 
       - name: Build and bench host reference
         run: |
-          python3 scripts/make_threads.py 8 build/kestrel_5_3_android.cpp \
-            --src src/kestrel_5_3_base.cpp \
-            --id-name "Kestrel 5.3 Android" \
+          python3 scripts/make_threads.py 8 build/kestrel_6_0_1_android.cpp \
+            --src src/kestrel_6_0_1_base.cpp \
+            --id-name "Kestrel 6.0.1 Android" \
             --hash-max 2048
           g++ -std=c++17 -O3 -DNDEBUG -pthread \
-            -o kestrel-host build/kestrel_5_3_android.cpp
+            -o kestrel-host build/kestrel_6_0_1_android.cpp
           EXPECT="$(tr -d '\r\n ' < tests/BENCH)"
           OUT="$(./kestrel-host bench 12 | tail -n 1)"
           echo "$OUT"
           echo "$OUT" | grep -q "nodes ${EXPECT} "
           printf 'uci\nisready\nposition startpos moves e2e4 e7e5\ngo depth 10\nquit\n' \
             | ./kestrel-host | tee host-uci.txt
+          grep -q '^id name Kestrel 6.0.1 Android$' host-uci.txt
           grep -q '^uciok' host-uci.txt
           grep -q '^readyok' host-uci.txt
           grep -q '^bestmove ' host-uci.txt
@@ -61,13 +74,13 @@ jobs:
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/${NDK_VERSION}"
           export ANDROID_API=24
-          bash scripts/build-android-arm64.sh dist/kestrel-5.3-android-arm64-neon
+          bash scripts/build-android-arm64.sh dist/kestrel-6.0.1-android-arm64-neon
 
       - name: Verify Android ELF and NEON instructions
         shell: bash
         run: |
           set -euo pipefail
-          BIN=dist/kestrel-5.3-android-arm64-neon
+          BIN=dist/kestrel-6.0.1-android-arm64-neon
           TOOL="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$TOOL/llvm-readelf" -h "$BIN" | tee elf-header.txt
           grep -q 'AArch64' elf-header.txt
@@ -110,6 +123,6 @@ jobs:
       - name: Upload Android ARM64 NEON engine
         uses: actions/upload-artifact@v4
         with:
-          name: Kestrel-5.3-Android-ARM64-NEON
-          path: dist/kestrel-5.3-android-arm64-neon
+          name: Kestrel-6.0.1-Android-ARM64-NEON
+          path: dist/kestrel-6.0.1-android-arm64-neon
           if-no-files-found: error
