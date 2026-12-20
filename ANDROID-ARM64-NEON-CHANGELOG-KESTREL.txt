@@ -1,13 +1,12 @@
-Kestrel 5.3 — Android ARM64 NEON port
+Kestrel 6.0.1 — Android ARM64 NEON port
 
-- Added explicit baseline AArch64 NEON kernels for NNUE feature-row accumulation and removal.
-- Added NEON fused make/unmake accumulator deltas and Finny-cache row passes.
-- Added NEON clipping / pair-product generation for NNUE input features.
-- Added NEON exact int32 layer-2 accumulation and fused float layer-3/output operations for the shipped 16/32 head.
-- Preserved the generic scalar implementation on non-AArch64 targets and retained the existing AVX2 implementation unchanged.
-- Added a dedicated Android Bionic API 24 build script and a GitHub Actions workflow using NDK r27c.
-- Generates an 8-search-copy mobile build from the upstream base source (Threads 1–8), retaining multithreading without carrying all 128 release search copies into the mobile executable. It uses the Kestrel 5.3 engine ID and caps the Hash option at 2048 MB.
-- Embeds the upstream Kestrel 5.3 network downloaded from the v5.3 release; the network is not a separate DroidFish runtime dependency.
-- Uses baseline ARM64 NEON only. No SDOT/UDOT variant is advertised because the current network data types do not expose a suitable int8-by-int8 dot-product kernel.
+- The Android build now starts from upstream `src/kestrel_6_0_1_base.cpp`, not the older 5.3 base source.
+- Ported the established 5.3 Android baseline-NEON NNUE kernels into the 6.0.1 source while preserving the 6.0.1 search and bare-king endgame fixes.
+- Added AArch64 NEON feature-transformer row updates, fused accumulator deltas, Finny-cache row passes, clipped feature products, exact int32 layer-2 accumulation, and fused float layer-3/output operations.
+- Kept the generic scalar fallback for non-AArch64 builds and left the AVX2 implementation intact.
+- The workflow downloads the official `kestrel_net_6_0_1.bin` asset, checks its `KSTRNET4` header and plausible size, then embeds it through the source's `.incbin "kestrel_net.bin"` directive.
+- Generates an 8-search-copy mobile build (Threads 1–8) and caps Hash at 2048 MB.
+- Uses Android Bionic ARM64, API 24, NDK r27c, and baseline `armv8-a+simd` NEON only. It does not assume DotProd.
+- Updates the host benchmark reference to the official 6.0.1 depth-12 result of 333,591 nodes.
 
-No intended changes to search, move generation, time management, evaluation weights, network parameters or UCI semantics.
+The port changes only the architecture-specific NNUE implementation and Android build configuration; it retains the 6.0.1 source's search, evaluation settings, network architecture, and UCI semantics. Android runtime correctness and performance still require on-device verification.
